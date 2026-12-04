@@ -9,9 +9,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/runs_1m")
-UNSEEN_JSON = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/figures_1m/unseen_6stage.json")
-OUT_DIR = Path("/media/xieh0a/data/huanyi/courses/rl/final/overleaf_report/figures")
+REPO = Path(__file__).resolve().parent
+ROOT = REPO / "runs_1m"
+UNSEEN_JSON = REPO / "figures_1m" / "unseen_6stage.json"   # produced by eval_unseen6.py
+OUT_DIR = REPO / "figures_report"                          # copy these PDFs into the Overleaf figures/ folder
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 SEEDS = [2, 3, 5]

@@ -11,10 +11,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
-ROOT = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/runs_1m")
-UNSEEN_JSON = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/figures_1m/unseen_6stage.json")
-PAPER_PDF = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/paper/e3b_neurips2022.pdf")
-OUT_DIR = Path("/media/xieh0a/data/huanyi/courses/rl/final/e3b_project/slides/figures")
+REPO = Path(__file__).resolve().parent
+ROOT = REPO / "runs_1m"
+UNSEEN_JSON = REPO / "figures_1m" / "unseen_6stage.json"   # produced by eval_unseen6.py
+PAPER_PDF = REPO / "paper" / "e3b_neurips2022.pdf"         # the E3B paper PDF (not included in the repo)
+OUT_DIR = REPO / "slides" / "figures"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 SEEDS = [2, 3, 5]

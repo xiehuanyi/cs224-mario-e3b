@@ -2,11 +2,13 @@
 
 **Paper:** Mikael Henaff, Roberta Raileanu, Minqi Jiang, Tim Rocktäschel. **Exploration via Elliptical Episodic Bonuses (E3B)**. NeurIPS 2022 (`arXiv:2210.05805`).
 
-We implement E3B's core contribution—a separate lightweight Inverse Dynamics Model (IDM) feature encoder $\phi(s) \in \mathbb{R}^{128}$ paired with an episodic elliptical novelty bonus $b(s_{t+1}) = \phi(s_{t+1})^\top C_t^{-1} \phi(s_{t+1})$ (Eq. 1, no square root) updated in $O(d^2)$ time via the Sherman–Morrison rank-1 formula—on top of the CS224 starter Double DQN (`ddqn.py`). All **66 runs (22 methods × 3 seeds `{2, 3, 5}` = 66M env steps)** are trained from scratch (`INIT = None`) under the exact same **1,000,000 environment step** budget on KAUST Ibex V100/A100 GPUs and evaluated with **100% unmodified evaluation** (`verify.py` / `play_game`, held-out stages `1-3` and strictly unseen `2-1`, plus a 6-stage held-out suite `1-3, 1-4, 2-1, 3-1, 4-1, 5-1`).
+We implement E3B's core contribution—a separate lightweight Inverse Dynamics Model (IDM) feature encoder $\phi(s) \in \mathbb{R}^{128}$ paired with an episodic elliptical novelty bonus $b(s_{t+1}) = \phi(s_{t+1})^\top C_t^{-1} \phi(s_{t+1})$ (Eq. 1, no square root) updated in $O(d^2)$ time via the Sherman–Morrison rank-1 formula—on top of the CS224 starter Double DQN (`ddqn.py`). All **66 runs (22 methods × 3 seeds `{2, 3, 5}` = 66M env steps)** are trained from scratch (`INIT = None`) under the exact same **1,000,000 environment step** budget on KAUST Ibex V100/A100 GPUs. Evaluation always uses the unmodified environment (`shaped=False`): the full game with `play_game` (exactly at 1M steps; intermediate evaluations stop a life after 250 steps without progress), the validation stages `1-3` and `2-1` (used to pick `best.pt`), and the test stages `1-4, 3-1, 4-1, 5-1` (Test-4), which are never used for any decision. Held-out-6 is the mean over all six non-training stages.
+
+**Names used in the report** (`main_v1` on Overleaf): `E3B (Raw Paper Eq. 1)` = E3B-Raw, `E3B + L2-Norm & s0-Seed` = E3B-Norm, `E3B + L2 + Warmup/Anneal` = E3B-Sched (our final method), `Unseen-6` = Held-out-6, `Fresh Replay` / `rep_fresh` = recency-weighted replay. "Peak" and "Best Score" columns are the maximum over the 21 training-time evaluations and are therefore optimistic. "Late ExtRet" is the return under the default training reward on training episodes, not an evaluation return.
 
 ## 1. Standard `1-1` Protocol (33 Runs)
 
-| Method | 1-2 Cleared | Peak Stages | Final Stages | Best Score (`verify.py`) | Late 2-1 X | Unseen-6 `final.pt` X | Late ExtRet | Final Loss |
+| Method | 1-2 Cleared | Peak Stages | Final Stages | Best Score (max over evals) | Late 2-1 X | Unseen-6 `final.pt` X | Late ExtRet | Final Loss |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `pretrained.pt` (ref) | 1/1 | 2.00 | 2.00 | 38,650 | 462 | 541.7 | — | — |
 | **DDQN Baseline** | 2/3 | 1.67 ± 0.58 | 1.00 ± 0.00 | 33,850 ± 9,097 | **700 ± 135** | 577.6 | 5,633 ± 351 | 1.85 ± 0.17 |
@@ -23,7 +25,7 @@ We implement E3B's core contribution—a separate lightweight Inverse Dynamics M
 
 ## 2. Diagnostic Ablations: Reward, Discount & Replay (27 Runs, Unmodified Eval)
 
-| Ablation | Method | 1st 1-1 (k) | Final Stages | Best Score | Late Train X | Late True ExtRet | Unseen-6 `best`/`final` | Final Loss |
+| Ablation | Method | 1st 1-1 (k) | Final Stages | Best Score (max over evals) | Late Train X | Late ExtRet (default reward) | Unseen-6 `best`/`final` | Final Loss |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **R1: Sparse (1000px)** | DDQN | — | 0.00 ± 0.00 | 467 ± 551 | 694 ± 151 | 800 ± 242 | 363.3 / 221.7 | 0.09 |
 | **R1: Sparse (1000px)** | **E3B** | — | 0.00 ± 0.00 | **1,567 ± 379 (3.4×)** | **1,612 ± 158 (2.3×)** | **2,091 ± 228 (2.6×)** | **436.8 / 333.5** | 0.16 |
@@ -36,7 +38,7 @@ We implement E3B's core contribution—a separate lightweight Inverse Dynamics M
 | **Replay (`τ=8k` fresh)** | **E3B** | 267 ± 29 | 1.00 ± 0.00 | 29,017 ± 10,814 (s5: **41,450**) | 1,615 ± 95 | 5,538 ± 65 | **736.3** / 437.6 | **1.74** |
 
 - **CMDP Multi-Stage Control (6 Runs, `{1-1, 1-2, 4-1, 5-1}` $\to$ strictly unseen `1-3, 1-4, 2-1, 3-1`)**: On `best.pt`, `CMDP E3B` beats `CMDP DDQN` on strictly unseen 4-stage mean (`596.3` vs `555.2`) and clears Stage `5-1` (s3). On `final.pt`, `CMDP E3B` clears Stage `4-1` (s2, mean `4-1` x `3,132` vs `CMDP DDQN`'s `1,577` with `0` flags).
-- **Top 4 Verified `verify.py` Scores (All E3B!)**: `r2_clip_e3b/s3/best.pt` (**43,450**), `r2_clip_e3b/s2/final.pt` (**42,950**), `e3b_l2_anneal/s2/best.pt` (**42,000**), `rep_fresh_e3b/s5/best.pt` (**41,450**) — all clearing 2 full stages and beating `pretrained.pt` (38,650).
+- **Top 4 Verified `verify.py` Scores**: `r2_clip_e3b/s3/best.pt` (**43,450**), `r2_clip_e3b/s2/final.pt` (**42,950**), `e3b_l2_anneal/s2/best.pt` (**42,000**), `rep_fresh_e3b/s5/best.pt` (**41,450**) — all clearing 2 full stages and beating `pretrained.pt` (38,650). All four are E3B variants, but note that 16 of the 22 configurations are E3B variants, so E3B had more chances.
 - **Submission checkpoint**: `submission/final.pt` (`r2_clip_e3b`, seed 3 `best.pt`) verified with unmodified `verify.py`: `STAGES CLEARED: 2 | GAME SCORE: 43450`.
 - **Full tables & 7 figures**: See `figures_1m/summary_1m.md`, `figures_1m/unseen_6stage.json`, and `figures_1m/*.png`.
 
@@ -52,6 +54,9 @@ We implement E3B's core contribution—a separate lightweight Inverse Dynamics M
 | `ibex_submit_opt2.slurm` | Wave 3 (`--array=0-11`, 12 runs): `e3b_l2_pareto`, `e3b_hybrid`, `cmdp_ddqn`, `cmdp_e3b`. |
 | `ibex_submit_ablate2.slurm` | Wave 4 (`--array=0-26`, 27 runs): 3 reward modes (`sparse`, `clip`, `death_pen`), `gamma=0.97`, and recency-weighted intrinsic replay (`tau=8000`). |
 | `analyze_1m.py` | Computes 3-seed aggregate metrics across all 66 runs and generates `figures_1m/*.png` and `figures_1m/summary_1m.md`. |
+| `eval_unseen6.py` | Held-out evaluation behind Test-4 and Held-out-6: plays every `best.pt` / `final.pt` once on 1-3, 1-4, 2-1, 3-1, 4-1, 5-1 with the training-time evaluator (`vec_experiment.evaluate_stage`) and writes `figures_1m/unseen_6stage.json`. Checked against the stored values for `pretrained.pt` and `submission/final.pt` (all 12 stage results identical). |
+| `make_neurips_figures.py`, `make_slide_figures.py` | Report and slide figures from `runs_1m/` and `figures_1m/unseen_6stage.json`. |
+| `baseline_check/` | Independent single-environment DDQN baseline (report, Section 4): trainer, evaluation, CSV logs and a summary script. See `baseline_check/README.md`. |
 | `ddqn.py`, `agent.py`, `mario_env.py`, `verify.py`, `train.py` | Unmodified CS224 v1.1 starter-kit files. |
 | `submission/final.pt` | Best verified E3B (`r2_clip_e3b`, seed 3 `best.pt`) checkpoint (`verify.py`: `STAGES CLEARED: 2, GAME SCORE: 43450`). |
 
@@ -85,3 +90,12 @@ Generate all 7 figures & summary tables:
 ```sh
 python analyze_1m.py
 ```
+
+Held-out evaluation (Test-4 / Held-out-6) of the saved checkpoints. The checkpoints of the 66 runs stay on the cluster (only `metrics.jsonl` and `config.json` are in this repo), so run this where they are:
+```sh
+python eval_unseen6.py                               # all runs_1m/<method>/seed<k>/{best,final}.pt + pretrained.pt
+python eval_unseen6.py --single submission/final.pt  # one checkpoint
+python make_neurips_figures.py                       # report figures -> figures_report/
+```
+
+Independent DDQN baseline check (single environment, starter hyperparameters): see `baseline_check/README.md`.
