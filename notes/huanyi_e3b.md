@@ -12,7 +12,7 @@ $$
 C_0 = \lambda I, \qquad C_0^{-1} = \lambda^{-1} I, \quad \lambda > 0.
 $$
 
-$\lambda$ 是 ridge，保证 $C$ 可逆。之后每一步是下面这六件事。
+$\lambda$ 是 ridge，保证 $C$ 可逆。之后每一步是下面这七件事。最后一件才把 $\bar r$ 交回给 $Q$。
 
 **1. 走一步。** 策略在 $s_t$ 选 $a_t$，环境给出 $s_{t+1}$ 和外在奖励 $r^{\mathrm{ext}}$。原文的策略是 on-policy 的 IMPALA / PPO，这一步的奖励当步就用来更新，不进 replay。
 
@@ -38,23 +38,41 @@ $$
 C_{t+1}^{-1} = C_t^{-1} - \frac{u u^{\top}}{1+b}.
 $$
 
-**5. 把 bonus 加进奖励。** 原文用 bonus 的运行标准差 $\sigma_b$ 把尺度稳住：
+**5. 合成这一步真正用于学习的奖励。** 原文用 bonus 的运行标准差 $\sigma_b$ 把尺度稳住，$\beta$ 是常数：
 
 $$
 \bar r_t = r^{\mathrm{ext}}_t + \beta \,\frac{b_t}{\sigma_b}.
 $$
 
-$\beta$ 在原文里是常数。策略用 $\bar r_t$ 更新。
+到这里 bonus 的计算结束。$\bar r_t$ 才是后面策略看到的 $r$。
 
-**6. 本局结束，椭圆清掉。** $C^{-1}$ 回到 $\lambda^{-1}I$。下一局即使画面很像，也重新计「这局里见过没有」。这是 episodic，不是从训练开始一直累加。
+**6. $\bar r_t$ 拿去更新策略，下一步用更新后的策略选动作。** 原文是 on-policy：$\bar r_t$ 当步进入 return，更新当前的 IMPALA / PPO。新画面的 $\bar r$ 高，离开旧画面的动作概率就上升。
 
-原文能工作，靠三个前提：奖励稀疏或者很晚才到；每局环境会变（procedural level、3D 场景）；on-policy，bonus 不会在 replay 里放旧。
+我们的策略是 Double DQN。$\bar r_t$ 和 $(s_t, a_t, s_{t+1}, \mathrm{done})$ 一起进 replay。抽出来之后，它就是 Bellman 目标里的那个 $r$：
+
+$$
+y = \bar r + (1-\mathrm{done})\,\gamma\, Q_{\mathrm{target}}\!\left(s', \arg\max_a Q_{\mathrm{online}}(s', a)\right).
+$$
+
+损失是 $\mathrm{SmoothL1}\big(Q_{\mathrm{online}}(s,a),\, y\big)$，只更新 `MarioQNet`。IDM 的交叉熵是另一条损失，只更新 $\phi$ 和动作头，不更新 $Q$。下一步的 $\epsilon$-greedy 读的就是这个 $Q$：bonus 高的转移把对应动作的 $Q$ 抬高，智能体更愿意再选它。
+
+评估把 $\beta$ 拿掉，动作是 $\arg\max Q$。$\bar r$ 里的 bonus 不会出现在测试里，它只在训练时改过 $Q$。存盘也只存这个 $Q$。
+
+**7. 本局结束，椭圆清掉。** $C^{-1}$ 回到 $\lambda^{-1}I$。下一局即使画面很像，也重新计「这局里见过没有」。这是 episodic，不是从训练开始一直累加。$Q$ 不清，清的只有 $C$。
+
+原文能工作，靠三个前提：奖励稀疏或者很晚才到；每局环境会变（procedural level、3D 场景）；on-policy，$\bar r$ 当步就用掉，不会在 replay 里变成旧的 $r$。
 
 ## 2. 接到马里奥时，流程里改了哪几步
 
 课程的起点是 off-policy Double DQN。奖励是很密的 $\Delta x$（向右大约每步 $+6$ 到 $+7$），$\gamma=0.9$，掉一条命就算终止。Equation 1 没有改。改的是 bonus 写进谁、椭圆何时清、$\phi$ 和 $\beta$ 的尺度。
 
-**奖励不再在采集的那一步写死。** DDQN 的 Bellman 目标从 replay 里抽。如果采集时就把 $\beta_{\mathrm{old}}\,b$ 加进 buffer，后来 IDM 和 $\beta$ 都变了，目标里还是旧 bonus。buffer 里分开存 $r^{\mathrm{ext}}$ 和单位 bonus $\tilde b = b/\sigma_b$。取样时再用当时的 $\beta(t)$。recency 版本再乘 $\exp(-\mathrm{age}/\tau)$，$\tau=8000$。评估只用外在奖励。
+**写进 $y$ 的那个 $r$ 不再在采集时冻住。** 上面的目标每次都从 replay 里抽 $\bar r$。如果采集时就把 $\beta_{\mathrm{old}}\,b$ 加死，后来 IDM 和 $\beta$ 变了，$y$ 里还是旧 bonus。buffer 里分开存 $r^{\mathrm{ext}}$ 和单位 bonus $\tilde b = b/\sigma_b$，取样时再合成
+
+$$
+\bar r = r^{\mathrm{ext}} + \beta(t)\,\tilde b.
+$$
+
+recency 版本再乘 $\exp(-\mathrm{age}/\tau)$，$\tau=8000$。评估时 $\beta=0$，所以 $y$ 退回纯外在奖励，但那只发生在测试；$Q$ 已经在训练里被带 bonus 的 $y$ 推过了。
 
 **掉一条命也清椭圆。** DDQN 把掉命当成 terminal。只在整局结束才清的话，新的一条命还带着上一条命走过的方向。`done` 或掉命都把对应环境的 $C^{-1}$ 设回 $\lambda^{-1}I$。
 
@@ -79,7 +97,7 @@ Raw Equation 1 打不过 DDQN 是这三个前提都不成立，不是 Sherman–
 
 1. GPU 对 16 个状态做一次 $\epsilon$-greedy，得到 16 个动作。
 2. 16 个线程同时调用 `FastMarioEnv`。NES 的 `smb_step` 在 C++ 里放掉 GIL，所以这 16 步是真的并行。
-3. 环境还在跑的时候，GPU 做 2 次 DDQN 更新（batch 256）。IDM 每 2 次 Q 更新做一次。学习不再等在环境后面。
+3. 环境还在跑的时候，GPU 做 2 次 DDQN 更新（batch 256）。每次更新用的就是 replay 里的 $\bar r$，损失回到 $Q_{\mathrm{online}}$。IDM 每 2 次 Q 更新做一次，只动 $\phi$。这一步结束时，下一步用来选动作的 $Q$ 已经是新的。
 4. 收回 16 帧。帧以 `uint8` 留在 GPU 上的 replay 里，采样不再把观测从 CPU 拷回来。
 5. 16 个 $\phi$ 一次编码，16 个 $C^{-1}$ 一次 `bmm` 做 Sherman–Morrison。每 64 步做 $C^{-1}\leftarrow\frac12(C^{-1}+C^{-\top})$，把 FP32 rank-1 更新累积的不对称消掉。
 6. `done` 或掉命的那几路，只清它们自己的 $C^{-1}$。
