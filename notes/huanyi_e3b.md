@@ -48,13 +48,21 @@ $$
 
 **6. $\bar r_t$ 拿去更新策略，下一步用更新后的策略选动作。** 原文是 on-policy：$\bar r_t$ 当步进入 return，更新当前的 IMPALA / PPO。新画面的 $\bar r$ 高，离开旧画面的动作概率就上升。
 
-我们的策略是 Double DQN。$\bar r_t$ 和 $(s_t, a_t, s_{t+1}, \mathrm{done})$ 一起进 replay。抽出来之后，它就是 Bellman 目标里的那个 $r$：
+我们的策略是 Double DQN。$\bar r_t$ 和 $(s_t, a_t, s_{t+1}, d_t)$ 一起进 replay。抽出来训练时分两步，和 `ddqn.py` 里的 `ddqn_target_from_q_values` 一样。
+
+下一步该选哪个动作，用正在学的网络决定，避免目标网络自己又选又打分：
 
 $$
-y = \bar r + (1-\mathrm{done})\,\gamma\, Q_{\mathrm{target}}\!\left(s', \arg\max_a Q_{\mathrm{online}}(s', a)\right).
+a^{*} = \arg\max_a Q_{\mathrm{online}}(s_{t+1}, a).
 $$
 
-损失是 $\mathrm{SmoothL1}\big(Q_{\mathrm{online}}(s,a),\, y\big)$，只更新 `MarioQNet`。IDM 的交叉熵是另一条损失，只更新 $\phi$ 和动作头，不更新 $Q$。下一步的 $\epsilon$-greedy 读的就是这个 $Q$：bonus 高的转移把对应动作的 $Q$ 抬高，智能体更愿意再选它。
+$Q_{\mathrm{online}}(s_t, a_t)$ 要拟合的数是
+
+$$
+\bar r_t + (1-d_t)\,\gamma\, Q_{\mathrm{target}}(s_{t+1}, a^{*}).
+$$
+
+$d_t=1$ 表示这一步掉命或本局结束，后面那一项是 0。损失是 Smooth L1，只更新 `MarioQNet`。IDM 的交叉熵是另一条损失，只更新 $\phi$ 和动作头，不更新 $Q$。下一步的 $\epsilon$-greedy 读的就是这个 $Q$：bonus 高的转移把对应动作的 $Q$ 抬高，智能体更愿意再选它。
 
 评估把 $\beta$ 拿掉，动作是 $\arg\max Q$。$\bar r$ 里的 bonus 不会出现在测试里，它只在训练时改过 $Q$。存盘也只存这个 $Q$。
 
@@ -66,13 +74,13 @@ $$
 
 课程的起点是 off-policy Double DQN。奖励是很密的 $\Delta x$（向右大约每步 $+6$ 到 $+7$），$\gamma=0.9$，掉一条命就算终止。Equation 1 没有改。改的是 bonus 写进谁、椭圆何时清、$\phi$ 和 $\beta$ 的尺度。
 
-**写进 $y$ 的那个 $r$ 不再在采集时冻住。** 上面的目标每次都从 replay 里抽 $\bar r$。如果采集时就把 $\beta_{\mathrm{old}}\,b$ 加死，后来 IDM 和 $\beta$ 变了，$y$ 里还是旧 bonus。buffer 里分开存 $r^{\mathrm{ext}}$ 和单位 bonus $\tilde b = b/\sigma_b$，取样时再合成
+**加进那个目标的 $\bar r$ 不再在采集时冻住。** 每次更新都从 replay 里取奖励。如果采集时就把 $\beta_{\mathrm{old}}\,b$ 加死，后来 IDM 和 $\beta$ 变了，目标里还是旧 bonus。buffer 里分开存 $r^{\mathrm{ext}}$ 和单位 bonus $\tilde b = b/\sigma_b$，取样时再合成
 
 $$
 \bar r = r^{\mathrm{ext}} + \beta(t)\,\tilde b.
 $$
 
-recency 版本再乘 $\exp(-\mathrm{age}/\tau)$，$\tau=8000$。评估时 $\beta=0$，所以 $y$ 退回纯外在奖励，但那只发生在测试；$Q$ 已经在训练里被带 bonus 的 $y$ 推过了。
+recency 版本再乘 $\exp(-\mathrm{age}/\tau)$，$\tau=8000$。评估时 $\beta=0$，目标里就只剩外在奖励。这只发生在测试；$Q$ 已经在训练里被带 bonus 的目标推过了。
 
 **掉一条命也清椭圆。** DDQN 把掉命当成 terminal。只在整局结束才清的话，新的一条命还带着上一条命走过的方向。`done` 或掉命都把对应环境的 $C^{-1}$ 设回 $\lambda^{-1}I$。
 
