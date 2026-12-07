@@ -1,81 +1,98 @@
-# Huanyi Xie — E3B core 和 GPU 训练管线
+# E3B：算法流程、马里奥上的改动、向量化加速
 
-面试时可以先用这一句：
+Henaff 等人，NeurIPS 2022。代码在 `e3b.py`（IDM、椭圆 bonus、Sherman–Morrison）和 `vec_experiment.py`（16 环境的训练循环）。评估不加 bonus，存盘只留原来的 `MarioQNet`，`verify.py` 不用改。
 
-> 我实现的是 Henaff et al. (NeurIPS 2022) 的 E3B 本体：独立的逆动力学模型、椭圆 episodic bonus、以及 Sherman–Morrison 的 rank-1 更新。然后把它接到课程的 off-policy Double DQN 上，做成 16 个环境的 GPU 训练管线。评估端不加任何 E3B，checkpoint 和原来的 `verify.py` 兼容。
+## 1. 原文算法怎么走
 
-对应代码：`e3b.py`（公式、IDM、bonus、单位测试），`vec_experiment.py`（把这个模块接进并行训练）。后面的 L2 / β 退火 / 解耦 Q 是 An 的设计变体，奖励和评估诊断是 Xinyu 的，环境线程和集群调度是 Yanbo 的。那些变体都跑在这套核心上面。
+E3B 把「这一局里见过几次」从离散计数推广到像素。每一局里维护一个椭圆 $C_t$。新方向上的 bonus 大，反复走到的方向上 bonus 很快掉下去。
 
-## 和原文相同的部分
-
-这些不要说成我们的发明。
-
-1. **独立 IDM。** 编码器 $\phi(s)\in\mathbb{R}^{128}$ 不和 Q 网络共享。损失只预测这一步的动作：
+一局开始时
 
 $$
-\mathcal{L}_{\mathrm{IDM}}=-\log P(a_t\mid \phi(s_t),\phi(s_{t+1}))
+C_0 = \lambda I, \qquad C_0^{-1} = \lambda^{-1} I, \quad \lambda > 0.
 $$
 
-   这样 $\phi$ 会留下可控的东西（马里奥在哪、管子、坑），丢掉计时器、云、金币闪光这种和动作无关的像素。
+$\lambda$ 是 ridge，保证 $C$ 可逆。之后每一步是下面这六件事。
 
-2. **椭圆 bonus，没有开方。** 原文 Equation 1：
+**1. 走一步。** 策略在 $s_t$ 选 $a_t$，环境给出 $s_{t+1}$ 和外在奖励 $r^{\mathrm{ext}}$。原文的策略是 on-policy 的 IMPALA / PPO，这一步的奖励当步就用来更新，不进 replay。
 
-$$
-b(s_{t+1})=\phi(s_{t+1})^\top C_t^{-1}\phi(s_{t+1}),
-\qquad
-C_{t+1}=C_t+\phi\phi^\top,\quad C_0=\lambda I
-$$
-
-   one-hot 时它精确变成 $1/(N_e(s)+\lambda)$，不是 $1/\sqrt{N}$。单位测试对过这件事。
-
-3. **Sherman–Morrison，$O(d^3)$ 矩阵求逆改成 $O(d^2)$。** $u=C^{-1}\phi$，bonus $b=\phi^\top u$ 反正要算，更新就是
+**2. 用独立的逆动力学模型学特征。** 编码器 $\phi_\psi(s)\in\mathbb{R}^{d}$ 不和策略网络共享。一个小 MLP 只根据两帧的特征预测刚刚执行的动作：
 
 $$
-C^{-1}\leftarrow C^{-1}-\frac{uu^\top}{1+b}
+\mathcal{L}_{\mathrm{IDM}} = -\log P_\omega\big(a_t \mid \phi(s_t),\, \phi(s_{t+1})\big).
 $$
 
-   16 个环境合成一次 `torch.bmm`，不是每个环境各求一次逆。
+损失里只有动作。计时器、云、金币闪光预测不了 $a_t$，会被丢掉；马里奥的位置、管子、坑能预测动作，会留下来。
 
-4. **Episode 结束把 $C^{-1}$ 清回 $\lambda^{-1}I$。** 这是 episodic，不是一辈子累计。Fig. 6 的三个对照也在：`random`（冻住随机编码器）、`nonepisodic`（终身不清）、`q_encoder`（用 Q 网络倒数第二层，不用 IDM）。
+**3. 用当前椭圆算 bonus，不开方。** 这是原文 Equation 1：
 
-5. **bonus 除以运行标准差 $\sigma_b$。** 原文 Appendix 的尺度归一化。我们用 GPU 上的 Welford，不把标量同步回 CPU。
+$$
+b(s_{t+1}) = \phi(s_{t+1})^{\top} C_t^{-1} \phi(s_{t+1}).
+$$
 
-## 和原文不同的地方
+$\phi$ 如果是 one-hot，$C_t$ 是对角阵，上式精确等于 $1/(N_e(s)+\lambda)$，$N_e$ 是本局里的访问次数。不是 $1/\sqrt{N}$。
 
-原文是 on-policy IMPALA/PPO，环境是 Procgen / MiniHack / Habitat：奖励稀疏，每局地图还变。课程起点是 off-policy DDQN，马里奥默认奖励是很密的 $\Delta x$，$\gamma=0.9$，而且一条命掉了也要当终止。下面这些是为了接上这个设定，不是原文算法的一部分。
+**4. 用 Sherman–Morrison 更新逆矩阵。** 每步对 $d\times d$ 矩阵求逆是 $O(d^3)$。$C$ 只加了一项 $\phi\phi^{\top}$，所以逆可以 $O(d^2)$ 就地改。令 $u = C_t^{-1}\phi$，上面的 $b$ 就是 $\phi^{\top} u$，更新为
 
-| 我们改了什么 | 原文 | 为什么要改 |
-|---|---|---|
-| 宿主算法换成 DDQN | IMPALA / PPO，bonus 当步就用掉 | Replay 里的 bonus 会过期。默认做法是采集时写成 $r^{\mathrm{ext}}+\beta b$。后来的 fresh-replay 把 $r^{\mathrm{ext}}$ 和单位 bonus 分开存，取样时再乘当前的 $\beta(t)\exp(-\mathrm{age}/\tau)$ |
-| 掉一条命也重置 $C^{-1}$ | 只在 episode 结束重置 | DDQN 把掉命当成 terminal。不重置的话，同一条命里的椭圆还带着上一条命的方向 |
-| FP32 + 每 64 步对称化 $C^{-1}\leftarrow\frac12(C^{-1}+C^{-\top})$ | 论文实现基本是 FP64 | GPU 上 FP64 大约只有 FP32 吞吐的 1/32。FP32 的 rank-1 更新会慢慢不对称。500 步最大误差：FP64 $1.86\times 10^{-16}$，FP32、$N=16$ 是 $7.79\times 10^{-5}$ |
-| 试过 FP16 AMP，然后关掉 | 无 | IDM 那次前向 FP16 比 FP32+TF32 慢大约 38%（23.2 ms 对 16.8 ms）。训练保持 FP32 + TF32 + fused Adam |
-| 编码器和 Q 网络分开，评估时 E3B 参数是 0 | 论文的 policy 和 encoder 都在训练图里 | `MarioQNet` 不动。IDM 大约 26 万参数，是 Q 网络的 18%。`save_policy` 只存 Q，所以 `verify.py` 不用改 |
-| 输入是 $4\times 64\times 84$ 灰度，32 通道 ELU CNN | 论文编码器跟各自环境走 | 核和步长对齐课程的 Q 网络（8/4、4/2、2/1），输出维 128。ELU + 线性投影是原文 Appendix C.2.1，让嵌入正负都有 |
+$$
+C_{t+1}^{-1} = C_t^{-1} - \frac{u u^{\top}}{1+b}.
+$$
 
-再往后的三步是实验结果逼出来的，代码在同一个模块里，实验设计记在 An 的变体上。被问到“和原文公式差在哪”要能讲：
+**5. 把 bonus 加进奖励。** 原文用 bonus 的运行标准差 $\sigma_b$ 把尺度稳住：
 
-1. **L2 归一化 $\phi\leftarrow\phi/\lVert\phi\rVert_2$，$\lambda$ 从 0.1 改到 0.01，bonus 裁到 5，重置时用出生帧 $s_0$ 先更新一次 $C^{-1}$。**
-   原文只靠 $\sigma_b$。IDM 的交叉熵会把 $\lVert\phi\rVert_2$ 推到大约 50，而 $b\propto\lVert\phi\rVert^2$，原始 bonus 到大约 4500，Q 和 TD loss 一起爆，1-2 关是 0/3。单位球上 $\lVert\phi\rVert_2=1$，bonus 回到大约 13，1-2 才重新打过。
+$$
+\bar r_t = r^{\mathrm{ext}}_t + \beta \,\frac{b_t}{\sigma_b}.
+$$
 
-2. **$\beta$ 不再是常数。** 先 5 万步从 0 升到 0.4（这段 IDM 准确率还接近随机，大约 24%），再线性降到 0.05。常数 $\beta=1.5$ 会拖慢第一次过 1-1，后期也干扰 1-2 的起跳。
+$\beta$ 在原文里是常数。策略用 $\bar r_t$ 更新。
 
-3. **解耦的 $Q_{\mathrm{int}}$ 是额外变体，不是 E3B 原文。** 外在奖励进原来的 Q，bonus 进另一个小 Q，行动时 $\arg\max(Q_{\mathrm{ext}}+\beta Q_{\mathrm{int}})$，评估只用 $Q_{\mathrm{ext}}$。
+**6. 本局结束，椭圆清掉。** $C^{-1}$ 回到 $\lambda^{-1}I$。下一局即使画面很像，也重新计「这局里见过没有」。这是 episodic，不是从训练开始一直累加。
 
-原文的三个前提在马里奥上都不成立，所以 raw Eq. 1 打不过 DDQN 是预期结果，不是实现错了：奖励不稀疏（$\Delta x$ 每步就有）、不是每局换地图、也不是 on-policy。把 $\Delta x$ 拿掉、改成每 1000 像素才给一次奖励之后，E3B 的探索优势才回到论文那个量级（距离大约 2.3 倍，回报大约 2.6 倍）。
+原文能工作，靠三个前提：奖励稀疏或者很晚才到；每局环境会变（procedural level、3D 场景）；on-policy，bonus 不会在 replay 里放旧。
 
-## 速度
+## 2. 接到马里奥时，流程里改了哪几步
 
-两套数不要混。
+课程的起点是 off-policy Double DQN。奖励是很密的 $\Delta x$（向右大约每步 $+6$ 到 $+7$），$\gamma=0.9$，掉一条命就算终止。Equation 1 没有改。改的是 bonus 写进谁、椭圆何时清、$\phi$ 和 $\beta$ 的尺度。
 
-- **只步进环境**（这台机器，2026-12，没有学习）：1 个 `FastMarioEnv` 大约 235 steps/s；8 路或 16 路大约 1200–1400 steps/s，**大约 5–6 倍**。16 路并不比 8 路更快，Python 的帧堆叠和线程派发还在。
-- **整段训练**（Ibex，采集加更新）：单环境大约 86 steps/s，16 环境的这条 GPU 管线是 **550–740 steps/s**。管线是：CPU 线程在跑 NES 的同时，GPU 做 2 次 DDQN 更新；replay 以 `uint8` 留在 GPU 上；16 个 $C^{-1}$ 一次 `bmm`。
+**奖励不再在采集的那一步写死。** DDQN 的 Bellman 目标从 replay 里抽。如果采集时就把 $\beta_{\mathrm{old}}\,b$ 加进 buffer，后来 IDM 和 $\beta$ 都变了，目标里还是旧 bonus。buffer 里分开存 $r^{\mathrm{ext}}$ 和单位 bonus $\tilde b = b/\sigma_b$。取样时再用当时的 $\beta(t)$。recency 版本再乘 $\exp(-\mathrm{age}/\tau)$，$\tau=8000$。评估只用外在奖励。
 
-Sherman–Morrison 本身不是瓶颈。`python e3b.py` 里单独的更新大约是一万七千步每秒。慢的是模拟器和每步的 Python。
+**掉一条命也清椭圆。** DDQN 把掉命当成 terminal。只在整局结束才清的话，新的一条命还带着上一条命走过的方向。`done` 或掉命都把对应环境的 $C^{-1}$ 设回 $\lambda^{-1}I$。
 
-## 被追问时
+**$\phi$ 的范数必须按住。** 原文只靠 $\sigma_b$。IDM 的交叉熵会把 $\|\phi\|_2$ 推到大约 50。$b$ 正比于范数的平方，原始 bonus 到大约 4500，Q 和 TD loss 一起胀，Stage 1-2 是 0/3。所以：
 
-- **bonus 为什么不加根号？** 加了就对不上 $1/(N+\lambda)$。原文 Equation 1 就没有根号。
-- **为什么不每步求逆？** $d=128$ 时求逆是 $O(d^3)$，rank-1 更新是 $O(d^2)$，而且 $u$ 和 bonus 是同一次矩阵向量乘。
-- **FP32 会不会把椭圆乘坏？** 会漂，所以每 64 步对称化。和精确求逆比，500 步最大元素误差在 $10^{-4}$ 这一档，单位测试在 `e3b.py` 里。
-- **评估为什么看不出 E3B？** bonus 只加在训练奖励上。存盘的是原来的 `MarioQNet`。
+- $\phi \leftarrow \phi/\|\phi\|_2$，范数锁在 1；
+- $\lambda$ 从 0.1 改到 0.01，否则单位球上的 ridge 会把 bonus 压得太小；
+- 归一化后的 bonus 裁到 5；
+- 重置时用出生帧 $s_0$ 先做一次 rank-1，开局站着不算全新方向。
+
+做完之后 $\|\phi\|_2=1$，raw bonus 大约 13，1-2 从 0/3 回到 2/3。
+
+**$\beta$ 改成先升后降。** 前 5 万步 IDM 准确率还接近随机（大约 24%），这段 $\beta$ 从 0 线性升到 0.4，避免用噪声 bonus 推策略。之后再线性降到 0.05，避免后期 bonus 干扰 1-2 的起跳。常数 $\beta=1.5$ 会把第一次过 1-1 拖到大约 350k 步。加上这个日程之后，3 个种子都过了 1-2，峰值分数 $39450\pm2215$。
+
+Raw Equation 1 打不过 DDQN 是这三个前提都不成立，不是 Sherman–Morrison 写错了。把 $\Delta x$ 拿掉、改成每 1000 像素才给一次奖励之后，同样的 bonus 把距离拉开大约 2.3 倍、回报大约 2.6 倍，和论文的稀疏奖励设定一致。
+
+## 3. 向量化：改了什么，快了多少
+
+单环境训练是走一步 NES，再等 GPU 学完，再走下一步。模拟器在 CPU，网络在 GPU，两边互相等。
+
+16 个环境的一个 tick 是：
+
+1. GPU 对 16 个状态做一次 $\epsilon$-greedy，得到 16 个动作。
+2. 16 个线程同时调用 `FastMarioEnv`。NES 的 `smb_step` 在 C++ 里放掉 GIL，所以这 16 步是真的并行。
+3. 环境还在跑的时候，GPU 做 2 次 DDQN 更新（batch 256）。IDM 每 2 次 Q 更新做一次。学习不再等在环境后面。
+4. 收回 16 帧。帧以 `uint8` 留在 GPU 上的 replay 里，采样不再把观测从 CPU 拷回来。
+5. 16 个 $\phi$ 一次编码，16 个 $C^{-1}$ 一次 `bmm` 做 Sherman–Morrison。每 64 步做 $C^{-1}\leftarrow\frac12(C^{-1}+C^{-\top})$，把 FP32 rank-1 更新累积的不对称消掉。
+6. `done` 或掉命的那几路，只清它们自己的 $C^{-1}$。
+
+精度上不用 FP64。这类 GPU 上 FP64 大约只有 FP32 吞吐的 1/32。FP16 的自动混合精度量过，IDM 那次前向是 23.2 ms，FP32 加 TF32 是 16.8 ms，慢了 38%，所以训练保持 FP32、TF32 和 fused Adam。和精确求逆比，500 步的最大元素误差：FP64 是 $1.86\times 10^{-16}$，FP32、$N=16$ 是 $7.79\times 10^{-5}$。
+
+速度要分成两套，不要混在一个倍数里。
+
+| | 单环境 | 并行之后 | 倍数 |
+|---|---:|---:|---:|
+| 只步进，不学习（本机，2026-12） | 235 steps/s | 8 路或 16 路，1200–1400 steps/s | 约 5–6× |
+| 整段训练，采集加更新（Ibex） | 约 86 steps/s | 550–740 steps/s | 约 6–9× |
+
+16 路并不比 8 路更快。每步还有 Python 的帧堆叠和线程派发，环境数加上去之后这部分不消失，所以加速不是按 $N$ 线性的。
+
+Sherman–Morrison 单独跑大约 17600 steps/s，不是瓶颈。慢的是模拟器。整段训练比「只步进」低一截，是因为 GPU 更新仍然占时间；提升来自两件事叠在一起：16 个 NES 同时走，以及它们在走的时候 GPU 已经在学习。
