@@ -4,6 +4,10 @@
 
 We implement E3B's core contribution—a separate lightweight Inverse Dynamics Model (IDM) feature encoder $\phi(s) \in \mathbb{R}^{128}$ paired with an episodic elliptical novelty bonus $b(s_{t+1}) = \phi(s_{t+1})^\top C_t^{-1} \phi(s_{t+1})$ (Eq. 1, no square root) updated in $O(d^2)$ time via the Sherman–Morrison rank-1 formula—on top of the CS224 starter Double DQN (`ddqn.py`). All **66 runs (22 methods × 3 seeds `{2, 3, 5}` = 66M env steps)** are trained from scratch (`INIT = None`) under the exact same **1,000,000 environment step** budget on KAUST Ibex V100/A100 GPUs and evaluated with **100% unmodified evaluation** (`verify.py` / `play_game`, held-out stages `1-3` and strictly unseen `2-1`, plus a 6-stage held-out suite `1-3, 1-4, 2-1, 3-1, 4-1, 5-1`).
 
+**Vectorized environment.** Stepping only (no learning), on this workstation in Dec 2026: one `FastMarioEnv` is about **235 steps/s**; 8 or 16 threaded workers reach about **1,200–1,400 steps/s**, roughly **5–6×**. Sixteen does not beat eight, because each step still pays for the Python frame stack and thread dispatch. End-to-end training on Ibex is a separate number: about **86 steps/s** for the single-env loop and **550–740 steps/s** for the 16-env GPU pipeline.
+
+A walkthrough of the E3B core and how it differs from Henaff et al. is in [`notes/huanyi_e3b.md`](notes/huanyi_e3b.md).
+
 ## 1. Standard `1-1` Protocol (33 Runs)
 
 | Method | 1-2 Cleared | Peak Stages | Final Stages | Best Score (`verify.py`) | Late 2-1 X | Unseen-6 `final.pt` X | Late ExtRet | Final Loss |
@@ -39,6 +43,15 @@ We implement E3B's core contribution—a separate lightweight Inverse Dynamics M
 - **Top 4 Verified `verify.py` Scores (All E3B!)**: `r2_clip_e3b/s3/best.pt` (**43,450**), `r2_clip_e3b/s2/final.pt` (**42,950**), `e3b_l2_anneal/s2/best.pt` (**42,000**), `rep_fresh_e3b/s5/best.pt` (**41,450**) — all clearing 2 full stages and beating `pretrained.pt` (38,650).
 - **Submission checkpoint**: `submission/final.pt` (`r2_clip_e3b`, seed 3 `best.pt`) verified with unmodified `verify.py`: `STAGES CLEARED: 2 | GAME SCORE: 43450`.
 - **Full tables & 7 figures**: See `figures_1m/summary_1m.md`, `figures_1m/unseen_6stage.json`, and `figures_1m/*.png`.
+
+## Contributions
+
+| Member | Primary files | What they own |
+|---|---|---|
+| **Huanyi Xie** | `e3b.py`, `vec_experiment.py` | E3B core (IDM, elliptical bonus, batched Sherman–Morrison, unit tests) and the GPU training pipeline. |
+| **Yanbo Cao** | `vec_experiment.py`, `ibex_submit_*.slurm` | Parallel `ThreadedMarioVecEnv`, GPU replay buffer, cluster scheduling, throughput notes, reproduction README. |
+| **An Zhong** | `e3b.py`, `ibex_submit_opt*.slurm` | Design variations (`l2`, warmup/anneal, decoupled `Q_int`, hybrid) and the Fig. 6 ablations (`random`, `nonepisodic`, `q_encoder`). |
+| **Xinyu Liu** | `analyze_1m.py`, `ibex_submit_ablate2.slurm` | Diagnostic ablations (`sparse`, `clip`, `death_pen`, `gamma=0.97`, recency replay), evaluation, figures. |
 
 ## Files
 

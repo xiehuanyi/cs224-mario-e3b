@@ -1,7 +1,9 @@
 """GPU-accelerated vectorized trainer for CS224 Super Mario Bros: DDQN Baseline vs Lightweight E3B & Ablations.
 
 Architecture for RTX 2080 Ti acceleration:
-- 16 threaded FastMarioEnv workers (C++ native smb_step releases Python GIL -> ~1,800-2,500 env steps/s).
+- 16 threaded FastMarioEnv workers (C++ native smb_step releases the Python GIL).
+  Env-only, this workstation (Dec 2026): 1 env ~235 steps/s; N=8 or 16 ~1,200-1,400 steps/s (~5-6x, not linear in N).
+  End-to-end training on Ibex is 550-740 steps/s versus ~86 for the single-env loop.
 - Asynchronous CPU-GPU double-pipelining: GPU runs FP16 Tensor Core DDQN + IDM gradient steps WHILE
   CPU threads step the NES emulators concurrently.
 - GPU-resident uint8 replay buffer (zero PCIe copy on sampling; 50k transitions ~1.0 GB VRAM).
